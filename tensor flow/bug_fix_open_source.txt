@@ -1,0 +1,291 @@
+================================================================================
+   OPEN-SOURCE BUG FIX WRITE-UP: TENSORFLOW ISSUE #131840 (PR #131856)
+================================================================================
+
+Author / Contributor : Jay-Frl (https://github.com/Jay-Frl)
+Repository           : tensorflow/tensorflow (master)
+Issue Reported       : https://github.com/tensorflow/tensorflow/issues/131840
+Related Merged PR    : https://github.com/tensorflow/tensorflow/pull/125594
+Pull Request Opened  : https://github.com/tensorflow/tensorflow/pull/131856
+Fork & Branch        : Jay-Frl/tensorflow : fix-bincount-maxlength-validation
+Commit SHA           : de6a11436aa13cc489944362d85d881e577d34aa
+Verified Version     : TensorFlow 2.22.1 (Python 3.12, isolated venv)
+Date                 : December 28, 2026
+
+--------------------------------------------------------------------------------
+1. THE SHORT STORY
+--------------------------------------------------------------------------------
+Think of tf.math.bincount like sorting numbered tickets into labeled buckets
+from 0 up to the largest number you saw.
+
+Two optional settings control how many buckets you get back:
+  - minlength : "Make sure the output has AT LEAST this many buckets (pad with 0)."
+  - maxlength : "Make sure the output has AT MOST this many buckets (skip extras)."
+
+Now ask yourself a simple question:
+  What should happen if someone asks for minlength=5 AND maxlength=2?
+
+That is mathematically impossible -- a list cannot be both at least 5 items
+long and at most 2 items long at the same time! It should raise a clear
+ValueError.
+
+In TensorFlow 2.22.1, however, the answer depended on what type of tensor
+you passed in:
+  - Dense tf.Tensor   -> Raised ValueError (correct!)
+  - tf.SparseTensor   -> Silently succeeded and returned [1, 1] of length 2 (BUG!)
+  - tf.RaggedTensor   -> Silently succeeded and returned [1, 1] of length 2 (BUG!)
+
+We found this live, uncontested bug (zero comments, zero competing PRs),
+reproduced it locally on TensorFlow 2.22.1, built a clean refactor following
+TensorFlow's own conventions, verified all 426 unit tests across the three
+bincount test suites, and opened PR #131856.
+
+
+--------------------------------------------------------------------------------
+2. WHY THIS BUG HAPPENED (ROOT CAUSE ANALYSIS)
+--------------------------------------------------------------------------------
+Earlier, merged TensorFlow PR #125594 ("Reject maxlength below minlength in
+bincount") noticed this contradiction and fixed it -- but ONLY in the dense
+implementation inside:
+  tensorflow/python/ops/bincount_ops.py
+
+Because TensorFlow uses a mechanism called API dispatch
+(@dispatch.dispatch_for_api(bincount_ops.bincount)), calling tf.math.bincount()
+does NOT always run the same function:
+  - Dense Tensor   -> bincount_ops.bincount()
+                      (tensorflow/python/ops/bincount_ops.py)
+  - SparseTensor   -> sparse_ops.bincount()
+                      (tensorflow/python/ops/sparse_ops.py)
+  - RaggedTensor   -> ragged_bincount_ops.bincount()
+                      (tensorflow/python/ops/ragged/ragged_bincount_ops.py)
+
+PR #125594 added the static check only to bincount_ops.bincount(), leaving
+both dispatched functions without the guard.
+
+Inside all three functions, TensorFlow computes the final output length like this:
+  output_size = gen_math_ops.maximum(minlength, output_size)
+  output_size = gen_math_ops.minimum(maxlength, output_size)
+
+Because minimum(maxlength, ...) runs AFTER maximum(minlength, ...), whenever
+maxlength < minlength, maxlength silently overwrote minlength! So asking for
+minlength=5 and maxlength=2 quietly produced a length-2 result, breaking the
+documented contract of minlength.
+
+
+--------------------------------------------------------------------------------
+3. THE REPRODUCTION (BEFORE THE PATCH)
+--------------------------------------------------------------------------------
+Code run on unmodified TensorFlow 2.22.1:
+
+  import tensorflow as tf
+
+  # Dense -> raises ValueError
+  tf.math.bincount(tf.constant([0, 1], dtype=tf.int32), minlength=5, maxlength=2)
+
+  # Sparse -> silently returns [1 1] (shape (2,))
+  sp = tf.SparseTensor(
+      indices=[[0], [1]],
+      values=tf.constant([0, 1], tf.int32),
+      dense_shape=[2],
+  )
+  tf.math.bincount(sp, minlength=5, maxlength=2)
+
+  # Ragged -> silently returns [1 1] (shape (2,))
+  rt = tf.ragged.constant([[0, 1]], dtype=tf.int32)
+  tf.math.bincount(rt, minlength=5, maxlength=2)
+
+Actual output BEFORE our fix:
+  Dense raised ValueError: Argument `maxlength` must be at least `minlength`,
+                           received minlength=5 and maxlength=2.
+  Sparse SILENTLY returned: [1 1] (2,)
+  Ragged SILENTLY returned: [1 1] (2,)
+
+
+--------------------------------------------------------------------------------
+4. THE SOLUTION (CLEAN, DRY REFACTOR)
+--------------------------------------------------------------------------------
+Instead of copy-pasting the same 20-line validation block into two more files
+(which would violate the DRY principle -- "Don't Repeat Yourself"), we
+followed the exact helper pattern TensorFlow already uses in bincount_ops.py
+(right next to validate_dense_weights):
+
+1. Extracted a shared helper in tensorflow/python/ops/bincount_ops.py:
+
+   def validate_minlength_maxlength(minlength, maxlength):
+     """Validates that statically known `maxlength` is at least `minlength`."""
+     if minlength is not None and maxlength is not None:
+       min_value = tensor_util.constant_value(minlength)
+       max_value = tensor_util.constant_value(maxlength)
+       if (
+           min_value is not None
+           and max_value is not None
+           and np.ndim(min_value) == 0
+           and np.ndim(max_value) == 0
+           and max_value < min_value
+       ):
+         raise ValueError(
+             "Argument `maxlength` must be at least `minlength`, received "
+             f"minlength={min_value} and maxlength={max_value}."
+         )
+
+   Smart edge-case handling preserved verbatim from merged PR #125594:
+   - Uses tensor_util.constant_value() so it catches both Python ints
+     (minlength=10, maxlength=5) AND constant tensors (tf.constant(10)).
+   - Checks np.ndim(...) == 0 so non-scalar bounds are left to the op itself.
+   - Skips dynamic (unknown at trace time) tensors so @tf.function with
+     runtime variables continues to trace smoothly.
+
+2. Reused the helper in all 3 bincount paths:
+   - bincount_ops.py        : validate_minlength_maxlength(minlength, maxlength)
+   - sparse_ops.py          : bincount_ops.validate_minlength_maxlength(...)
+   - ragged_bincount_ops.py : bincount_ops.validate_minlength_maxlength(...)
+
+   Both sparse_ops.py and ragged_bincount_ops.py already imported bincount_ops,
+   so ZERO new library dependencies were added!
+
+3. Added regression tests (matching PR #125594's exact style):
+   - test_maxlength_below_minlength_raises
+     (Python int bounds: minlength=10, maxlength=5)
+   - test_maxlength_below_minlength_raises_for_constants
+     (constant_op.constant(10) and constant_op.constant(5))
+   - test_maxlength_at_least_minlength_is_accepted
+     (parameterized valid bounds: (5, 10), (3, 3), and (0, 4))
+
+4. Updated Bazel BUILD files (strict_deps compliance):
+   TensorFlow uses Bazel with strict_deps enabled, meaning tests must
+   explicitly declare every module they import. Adding constant_op to the
+   two test files required adding "//tensorflow/python/framework:constant_op"
+   to their BUILD test targets.
+
+
+--------------------------------------------------------------------------------
+5. ALL 7 FILES CHANGED (DIFF SUMMARY)
+--------------------------------------------------------------------------------
+  1. tensorflow/python/ops/bincount_ops.py                  (+27 / -22)
+     -> Extracted validate_minlength_maxlength() and called it in dense path.
+  2. tensorflow/python/ops/sparse_ops.py                    (+2  / -0)
+     -> Called bincount_ops.validate_minlength_maxlength() in Sparse dispatch.
+  3. tensorflow/python/ops/ragged/ragged_bincount_ops.py    (+2  / -0)
+     -> Called bincount_ops.validate_minlength_maxlength() in Ragged dispatch.
+  4. tensorflow/python/ops/sparse_bincount_ops_test.py      (+22 / -0)
+     -> Added 3 regression test methods (5 test cases incl. parameterized).
+  5. tensorflow/python/ops/ragged/ragged_bincount_ops_test.py (+22 / -0)
+     -> Added 3 regression test methods (5 test cases incl. parameterized).
+  6. tensorflow/python/ops/BUILD                            (+1  / -0)
+     -> Added //tensorflow/python/framework:constant_op dep to sparse test.
+  7. tensorflow/python/ops/ragged/BUILD                     (+1  / -0)
+     -> Added //tensorflow/python/framework:constant_op dep to ragged test.
+
+
+--------------------------------------------------------------------------------
+6. VERIFICATION & TEST RESULTS (AFTER THE PATCH)
+--------------------------------------------------------------------------------
+Verified in an isolated Python 3.12 virtual environment (uv venv) running
+TensorFlow 2.22.1 with our exact patched files:
+
+  A. Eager mode (minlength=5, maxlength=2):
+     - Dense  -> ValueError: Argument `maxlength` must be at least `minlength`,
+                             received minlength=5 and maxlength=2.
+     - Sparse -> ValueError: Argument `maxlength` must be at least `minlength`,
+                             received minlength=5 and maxlength=2.
+     - Ragged -> ValueError: Argument `maxlength` must be at least `minlength`,
+                             received minlength=5 and maxlength=2.
+
+  B. Valid equal bounds (minlength=3, maxlength=3):
+     - Dense  -> [1 1 0] shape=(3,)
+     - Sparse -> [1 1 0] shape=(3,)
+     - Ragged -> [1 1 0] shape=(3,)
+
+  C. Graph mode (@tf.function):
+     - Sparse with static invalid bounds -> ValueError raised properly.
+     - Ragged with static invalid bounds -> ValueError raised properly.
+     - Ragged with dynamic tf.TensorSpec bounds -> [1 1] (no trace crash!).
+
+  D. Full TensorFlow unit test suites (426 total tests):
+     - bincount_ops_test.py        : Ran 126 tests in 2.506s  -> OK (skipped=3)
+     - sparse_bincount_ops_test.py : Ran 180 tests in 4.820s  -> OK (skipped=2)
+     - ragged_bincount_ops_test.py : Ran 120 tests in 2.247s  -> OK (skipped=3)
+
+
+--------------------------------------------------------------------------------
+7. HOW WE SUBMITTED THE PR (OPEN-SOURCE WORKFLOW)
+--------------------------------------------------------------------------------
+Because the full tensorflow/tensorflow repo is multiple gigabytes, we avoided
+a massive local clone and worked cleanly via the GitHub API:
+
+  1. Checked for competing PRs on #131840 -> none found.
+  2. Read CONTRIBUTING.md -> confirmed Google CLA + unit test requirements.
+  3. Forked tensorflow/tensorflow -> Jay-Frl/tensorflow.
+  4. Verified SHA-1 git blob hashes of all 7 local base files against
+     Jay-Frl/tensorflow:master (9561768484f50c81c8f5f57c9849c8499ed74f35)
+     to guarantee ZERO upstream drift before committing.
+  5. Created a single atomic commit using the GitHub Git Data API
+     (blobs -> tree -> commit -> branch ref):
+       branch : fix-bincount-maxlength-validation
+       commit : de6a11436aa13cc489944362d85d881e577d34aa
+  6. Verified the compare view showed ahead_by=1 and exactly 7 changed files.
+  7. Opened PR #131856 via the GitHub REST API targeting
+     tensorflow/tensorflow:master with "Fixes #131840".
+
+
+--------------------------------------------------------------------------------
+8. LIVE PR STATUS & WHAT HAPPENS NEXT
+--------------------------------------------------------------------------------
+At the time of this write-up, PR #131856 is LIVE and OPEN:
+  - URL          : https://github.com/tensorflow/tensorflow/pull/131856
+  - State        : open (merged: false)
+  - Labels       : awaiting review, size:M
+  - cla/google   : SUCCESS (Google Contributor License Agreement verified!)
+  - check-changes: SUCCESS
+
+What happens next in TensorFlow's contribution pipeline:
+  1. Triage & Review  -> A TensorFlow maintainer reviews the diff & tests.
+  2. Kokoro CI        -> Maintainer adds `kokoro:force-run` to run Google's
+                         internal CI/CD test suite across Linux/GPU/etc.
+  3. Copybara Merge   -> Once CI passes, Copybara syncs the PR into Google's
+                         internal codebase and marks PR #131856 as merged,
+                         automatically closing issue #131840.
+
+
+--------------------------------------------------------------------------------
+9. KEY TECHNICAL KEYWORDS GLOSSARY
+--------------------------------------------------------------------------------
+  - tf.math.bincount          : Counts occurrences of non-negative integers.
+  - Dense / Sparse / Ragged   : Three TensorFlow tensor types: normal grid,
+                                mostly-zeros compressed, and variable-length rows.
+  - API Dispatch              : Mechanism (@dispatch.dispatch_for_api) that routes
+                                one public function to different implementations
+                                based on the input tensor type.
+  - Static vs Dynamic Tensor  : Static values are known before running the graph
+                                (constants/ints); dynamic values are only known at
+                                runtime.
+  - constant_value()          : Helper in tensor_util that safely extracts a
+                                static NumPy value if known, else returns None.
+  - Refactor / DRY            : "Don't Repeat Yourself" -- moving shared logic
+                                into one reusable helper function.
+  - Regression Test           : A unit test added specifically to prove a bug
+                                is fixed and stops it from ever coming back.
+  - Parameterized Test        : One test method run automatically with multiple
+                                input combinations (via absl.testing.parameterized).
+  - Eager vs @tf.function     : Eager runs line-by-line immediately; @tf.function
+                                traces Python into a compiled graph.
+  - Bazel & strict_deps       : TensorFlow's build system requiring explicit
+                                dependency declarations in BUILD files.
+  - Fork / Branch / PR        : Copy of repo on your account, isolated line of
+                                work, and Pull Request proposing the merge.
+  - Git Blob / Tree / Commit  : Low-level Git objects used to build an atomic
+                                commit cleanly via the GitHub Git Data API.
+  - CLA (Google CLA)          : Contributor License Agreement required before
+                                Google-hosted open-source projects can merge PRs.
+  - Kokoro & Copybara         : Google's internal CI runner and repo-sync tool
+                                used to test and land approved TensorFlow PRs.
+
+================================================================================
+   NOTE: If someone asks in an interview what you contributed to TensorFlow:
+   "I fixed an API inconsistency bug (#131840) in tf.math.bincount where
+   SparseTensor and RaggedTensor silently bypassed the static
+   maxlength >= minlength check added for dense tensors in #125594. I refactored
+   the validation into a shared helper with strict_deps BUILD updates and
+   parameterized regression tests, verified 426 unit tests on TF 2.22.1, passed
+   Google's CLA and change checks, and opened PR #131856."
+================================================================================
