@@ -280,12 +280,7 @@ What happens next in TensorFlow's contribution pipeline:
   - Kokoro & Copybara         : Google's internal CI runner and repo-sync tool
                                 used to test and land approved TensorFlow PRs.
 
-================================================================================
-   NOTE: If someone asks in an interview what you contributed to TensorFlow:
-   "I fixed an API inconsistency bug (#131840) in tf.math.bincount where
-   SparseTensor and RaggedTensor silently bypassed the static
-   maxlength >= minlength check added for dense tensors in #125594. I refactored
-   the validation into a shared helper with strict_deps BUILD updates and
+
    parameterized regression tests, verified 426 unit tests on TF 2.22.1, passed
    Google's CLA and change checks, and opened PR #131856."
 ================================================================================
