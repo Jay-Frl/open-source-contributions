@@ -1,0 +1,183 @@
+================================================================================
+   OPEN-SOURCE BUG FIX WRITE-UP: LANGCHAIN ISSUE #42686 (PR #42695)
+================================================================================
+
+Author / Contributor : Jay-Frl (https://github.com/Jay-Frl)
+Repository           : langchain-ai/langchain (master)
+Issue Reported       : https://github.com/langchain-ai/langchain/issues/42686
+Pull Request Opened  : https://github.com/langchain-ai/langchain/pull/42695
+Fork & Branch        : Jay-Frl/langchain : fix-tool-emulator-default-scope
+Commit SHA           : e25be3bdcdddf5582c71c826ad8bb469704e9efd
+Verified Version     : langchain 1.7.1 / langchain-core 1.9.7 / langgraph 1.3.6
+Date                 : December 28, 2026
+
+--------------------------------------------------------------------------------
+1. THE SHORT STORY
+--------------------------------------------------------------------------------
+LangChain includes a testing helper called LLMToolEmulator. Instead of calling
+real tools (like a weather API or web search), it asks an LLM to pretend to be
+the tool and return a realistic fake response.
+
+By default, you pass tools=None, meaning "emulate tools automatically so my
+tests don't hit real external APIs."
+
+That convenience had TWO sneaky bugs:
+  1. Unknown / misspelled tool names returned FAKE SUCCESSES.
+     Suppose the model hallucinated "get_wether" instead of "get_weather".
+     Without the emulator, LangChain returns:
+       error: Error: get_wether is not a valid tool, try one of [get_weather].
+     With the emulator, it returned:
+       success: Emulated result
+     Your test passed even though production would fail!
+
+  2. State-updating middleware tools stopped working.
+     Tools contributed by other middleware -- like write_todos from
+     TodoListMiddleware and tool_search from ToolSearchMiddleware -- return a
+     LangGraph Command object that updates agent state (for example, saving the
+     agent's todo list or loading newly discovered tools). When emulated, they
+     returned plain text instead of a Command, so the todo list stayed None and
+     tool search never loaded anything.
+
+We reproduced both bugs live on LangChain 1.7.1, designed a safe and minimal
+fix that preserves side-effect safety (e.g., ShellToolMiddleware is NOT
+bypassed), added 10 regression tests, passed ruff and all 32 pytest cases, and
+opened PR #42695.
+
+
+--------------------------------------------------------------------------------
+2. ROOT CAUSE ANALYSIS
+--------------------------------------------------------------------------------
+In libs/langchain_v1/langchain/agents/middleware/tool_emulator.py, both
+wrap_tool_call() and awrap_tool_call() decided whether to emulate using a
+single line:
+
+  should_emulate = self.emulate_all or tool_name in self.tools_to_emulate
+
+When tools=None (self.emulate_all is True), that check returned True for
+EVERY call -- without ever checking request.tool!
+
+When ToolNode executes a tool call and passes ToolCallRequest to middleware:
+  - Unknown tool ("get_wether")     -> request.tool is None
+  - User tool ("get_weather")       -> request.tool.metadata = None,
+                                       return annotation = str
+  - write_todos (TodoListMiddleware)-> return annotation = Command[Any]
+  - tool_search (ToolSearchMW)      -> metadata = {'langchain_tool_search': True},
+                                       return annotation = Command[Any]
+  - call_tool (ToolSearchMW)        -> metadata = {'langchain_tool_search': True}
+                                       (internal dispatch / error-rejection tool)
+
+
+--------------------------------------------------------------------------------
+3. AN IMPORTANT SAFETY DESIGN CHOICE
+--------------------------------------------------------------------------------
+One tempting "shortcut" would have been:
+  "Skip ALL tools registered by other middleware."
+
+Why that would be dangerous:
+  ShellToolMiddleware and FilesystemFileSearchMiddleware are also middleware!
+  If LLMToolEmulator(tools=None) skipped every middleware tool, then a test
+  using the emulator could suddenly execute REAL bash commands via
+  ShellToolMiddleware!
+
+Instead, we scoped the skip narrowly to what actually breaks when emulated:
+  1. request.tool is None                     -> unknown / misspelled tool names
+  2. Return annotation is or contains Command -> state-updating tools
+  3. metadata["langchain_tool_search"] is True-> ToolSearchMiddleware internals
+
+Result:
+  - Misspelled tools fail loudly with the real "not a valid tool" error.
+  - write_todos, tool_search, and call_tool execute for real.
+  - Shell/filesystem/external tools are STILL safely emulated under tools=None.
+  - Explicit LLMToolEmulator(tools=[...]) opt-in ALWAYS wins (even if you
+    explicitly want to emulate write_todos or a dynamic unregistered tool).
+
+
+--------------------------------------------------------------------------------
+4. THE REPRODUCTION (BEFORE THE PATCH)
+--------------------------------------------------------------------------------
+Run on unmodified LangChain 1.7.1:
+
+  unknown tool | emulator=False : error: Error: get_wether is not a valid tool,
+                                         try one of [get_weather].
+  unknown tool | emulator=True  : success: Emulated result
+  write_todos  | todos          : None
+  tool_search  |                : success: 'Emulated result'
+
+
+--------------------------------------------------------------------------------
+5. THE SOLUTION (2 FILES CHANGED)
+--------------------------------------------------------------------------------
+  1. libs/langchain_v1/langchain/agents/middleware/tool_emulator.py (+56 / -16)
+     - Added _annotation_includes_command(annotation) supporting Command,
+       Command[...], Union[...], and PEP 604 `X | Y` unions.
+     - Added _returns_command(tool) inspecting func and coroutine with
+       typing.get_type_hints() plus a regex fallback for postponed/TYPE_CHECKING
+       annotations.
+     - Imported _OWN_TOOL from langchain.agents.middleware.tool_search so no
+       magic metadata string is duplicated.
+     - Added LLMToolEmulator._should_emulate(request) and reused it in both
+       wrap_tool_call() (sync) and awrap_tool_call() (async).
+     - Updated the __init__ docstring for tools=None behavior.
+
+  2. libs/langchain_v1/tests/unit_tests/agents/middleware/implementations/
+     test_tool_emulator.py (+319 / -1)
+     Added 10 new regression tests in TestLLMToolEmulatorDefaultScope:
+       1. test_none_tools_skips_unknown_tool_name (sync)
+       2. test_async_none_tools_skips_unknown_tool_name (async)
+       3. test_none_tools_runs_todo_list_middleware_tool (sync)
+       4. test_async_none_tools_runs_todo_list_middleware_tool (async)
+       5. test_none_tools_runs_tool_search_middleware_tool
+       6. test_none_tools_runs_tool_search_dispatch_tool
+       7. test_none_tools_emulates_user_tool_alongside_todo_middleware
+       8. test_none_tools_skips_union_command_tool (Command[Any] | str)
+       9. test_explicit_tools_can_still_emulate_write_todos
+      10. test_explicit_tools_can_still_emulate_unregistered_tool
+
+
+--------------------------------------------------------------------------------
+6. VERIFICATION (ISOLATED PYTHON 3.12 VENV)
+--------------------------------------------------------------------------------
+  - pytest (test_tool_emulator.py) : 32 passed, 1 warning in 3.97s
+                                     (22 existing + 10 new regression tests)
+  - ruff check (tool_emulator.py)  : All checks passed! (select = ["ALL"])
+  - ruff format --check (both)     : 2 files already formatted
+
+
+--------------------------------------------------------------------------------
+7. PR SUBMISSION & REPOSITORY CONVENTIONS
+--------------------------------------------------------------------------------
+LangChain enforces strict PR hygiene via .github/workflows/pr_lint.yml and
+.github/PULL_REQUEST_TEMPLATE.md:
+  - Title format  : fix(langchain): skip unknown and state-updating tools in
+                    LLMToolEmulator  (Conventional Commits + required scope)
+  - Auto-close    : "Fixes #42686" at the very top of the description
+  - Concise body  : Short human-readable description + "## Release note"
+  - Atomic commit : Created via GitHub Git Data API after SHA-1 drift check:
+                      branch : fix-tool-emulator-default-scope
+                      commit : e25be3bdcdddf5582c71c826ad8bb469704e9efd
+  - Live PR URL   : https://github.com/langchain-ai/langchain/pull/42695
+
+
+--------------------------------------------------------------------------------
+8. KEY TECHNICAL KEYWORDS GLOSSARY
+--------------------------------------------------------------------------------
+  - Middleware (AgentMiddleware) : Pluggable hook that intercepts model or tool
+                                   calls around an agent's execution loop.
+  - wrap_tool_call / awrap_*     : Sync and async middleware hooks wrapping each
+                                   tool execution.
+  - ToolCallRequest              : Request object passed into wrap_tool_call
+                                   containing tool_call args and resolved tool.
+  - ToolNode                     : LangGraph node that resolves tool names and
+                                   produces invalid-tool errors when missing.
+  - Command (langgraph.types)    : Return object used by tools to update agent
+                                   state directly (e.g., todos or loaded tools).
+  - Type Introspection           : Inspecting return annotations at runtime via
+                                   get_type_hints(), get_origin(), get_args().
+  - Union / PEP 604 (X | Y)      : Type annotations combining multiple return
+                                   types such as Command[Any] | str.
+  - Conventional Commits         : Structured commit/PR titles like
+                                   fix(langchain): ... enforced by PR lint CI.
+  - Regression Test              : Unit test ensuring a fixed bug never returns.
+  - Ruff                         : Fast Python linter & formatter used by CI.
+
+================================================================================

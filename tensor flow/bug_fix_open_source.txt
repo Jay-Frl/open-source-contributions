@@ -280,7 +280,4 @@ What happens next in TensorFlow's contribution pipeline:
   - Kokoro & Copybara         : Google's internal CI runner and repo-sync tool
                                 used to test and land approved TensorFlow PRs.
 
-
-   parameterized regression tests, verified 426 unit tests on TF 2.22.1, passed
-   Google's CLA and change checks, and opened PR #131856."
 ================================================================================
